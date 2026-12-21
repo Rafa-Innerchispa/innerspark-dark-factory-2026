@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/rlopez/band-work/official/result",
+  "sessions": 3,
+  "models": {
+    "gpt-5.6-luna": {
+      "input": 555382,
+      "cache_write": 0,
+      "cache_read": 38296842,
+      "output": 110033,
+      "first": "2026-12-21T14:48:40.867Z",
+      "last": "2026-12-21T15:27:14.503Z",
+      "sessions": 3
+    }
+  }
+}
