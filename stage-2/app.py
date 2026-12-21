@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+"""Dependency-free HTTP implementation of Exposure Stage 2."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import re
+import secrets
+import threading
+import functools
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+
+ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
+TOKEN_RE = re.compile(r"^Bearer ([^ ]+)$")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+NUM = r"(?:0|[1-9][0-9]{0,8})"
+WREN_RE = re.compile(rf"^({NUM})\.({NUM})\.({NUM})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")
+HERON_RE = re.compile(rf"^(?:({NUM})!)?({NUM}(?:\.{NUM}){{0,4}})(?:(a|b|rc)({NUM})|\.(post|dev)({NUM}))?$")
+CRANE_RE = re.compile(rf"^(?:({NUM}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?$")
+HERON_RANK = {"dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, "post": 5}
+
+
+def pkg_key(ecosystem: str, package: str) -> str:
+    return ecosystem + "\x00" + package
+
+
+def _wren_key(text):
+    m = WREN_RE.fullmatch(text)
+    if not m: raise BadInput("invalid wren version")
+    core = tuple(int(x) for x in m.groups()[:3])
+    pre = m.group(4)
+    ids = []
+    if pre:
+        for part in pre.split("."):
+            if part.isdigit():
+                if len(part) > 9 or (len(part) > 1 and part[0] == "0"): raise BadInput("invalid wren version")
+                ids.append((1, int(part)))
+            else: ids.append((0, part))
+    return core, 1 if pre is None else 0, tuple(ids)
+
+
+def _heron_key(text):
+    m = HERON_RE.fullmatch(text)
+    if not m: raise BadInput("invalid heron version")
+    epoch, release, pre, pre_n, other, other_n = m.groups()
+    nums = [int(x) for x in release.split(".")]
+    while nums and nums[-1] == 0: nums.pop()
+    kind, n = (pre, pre_n) if pre else (other, other_n)
+    return int(epoch or 0), tuple(nums), HERON_RANK[kind], int(n or 0)
+
+
+def _crane_weight(c):
+    return {"~": -1, ".": 300, "+": 301}.get(c, ord(c))
+
+
+def _crane_part(text):
+    runs = []
+    for letters, digits in re.findall(r"([^0-9]*)([0-9]*)", text):
+        if letters or digits:
+            runs.append((tuple(_crane_weight(c) for c in letters), int(digits or 0)))
+    return tuple(runs) + (((0,), 0),)
+
+
+def _crane_key(text):
+    m = CRANE_RE.fullmatch(text)
+    if not m or re.search(r"[0-9]{10}", text): raise BadInput("invalid crane version")
+    epoch, upstream, revision = m.groups()
+    return int(epoch or 0), _crane_part(upstream), _crane_part(revision or "0")
+
+
+@functools.lru_cache(maxsize=None)
+def version(ecosystem_or_text: str, text: str | None = None):
+    ecosystem = ecosystem_or_text if text is not None else "plain"
+    value = text if text is not None else ecosystem_or_text
+    if ecosystem not in ECOSYSTEMS or not isinstance(value, str) or not value.isascii() or len(value) > 64:
+        raise BadInput("invalid version")
+    if ecosystem == "plain":
+        if not VERSION_RE.fullmatch(value): raise BadInput("invalid version")
+        return tuple(int(x) for x in value.split("."))
+    if ecosystem == "wren": return _wren_key(value)
+    if ecosystem == "heron": return _heron_key(value)
+    return _crane_key(value)
+
+
+def inside(*args) -> bool:
+    if len(args) == 2:
+        ecosystem, value, ranges = "plain", args[0], args[1]
+    else:
+        ecosystem, value, ranges = args
+    at = version(ecosystem, value)
+    for row in ranges:
+        lo = version(ecosystem, row["introduced"]) if row["introduced"] is not None else None
+        hi = version(ecosystem, row["fixed"]) if row["fixed"] is not None else None
+        if (lo is None or at >= lo) and (hi is None or at < hi): return True
+    return False
+
+
+class BadInput(Exception):
+    pass
+
+
+def err(code: str, message: str = "request rejected") -> tuple[int, dict]:
+    return code_status(code), {"error": {"code": code, "message": message}}
+
+
+def code_status(code: str) -> int:
+    return {"unauthenticated": 401, "forbidden": 403, "not_found": 404,
+            "already_released": 409, "already_exists": 409,
+            "already_exploited": 409, "already_planned": 409,
+            "token_taken": 409, "idempotency_key_reuse": 409,
+            "stale_time": 409, "unknown_release": 409,
+            "validation_failed": 422}.get(code, 400)
+
+
+def is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def json_copy(v):
+    return json.loads(json.dumps(v, separators=(",", ":"), sort_keys=True))
+
+
+def valid_id(v: str) -> bool:
+    return isinstance(v, str) and bool(ID_RE.fullmatch(v))
+
+
+def valid_package(v: str) -> bool:
+    return isinstance(v, str) and bool(PACKAGE_RE.fullmatch(v))
+
+
+def valid_nonempty(v) -> bool:
+    return isinstance(v, str) and bool(v)
+
+
+def fix_by(opened: int, severity: int) -> int:
+    return opened + (7 if severity >= 90 else 30 if severity >= 70 else 90 if severity >= 40 else 180)
+
+
+def exact(obj: dict, fields: set[str]) -> None:
+    if not isinstance(obj, dict) or set(obj) != fields:
+        raise BadInput("unexpected fields")
+
+
+def range_obj(r, ecosystem="plain") -> dict:
+    exact(r, {"introduced", "fixed"})
+    if r["introduced"] is not None:
+        version(ecosystem, r["introduced"])
+    if r["fixed"] is not None:
+        version(ecosystem, r["fixed"])
+    if r["introduced"] is not None and r["fixed"] is not None and version(ecosystem, r["introduced"]) >= version(ecosystem, r["fixed"]):
+        raise BadInput("invalid range")
+    return {"introduced": r["introduced"], "fixed": r["fixed"]}
+
+
+def reset_state(body: dict, producer: str) -> dict:
+    exact(body, {"teams", "deployments", "feed_token", "scanner_token", "ops_token"})
+    if not isinstance(body["teams"], list) or not isinstance(body["deployments"], list):
+        raise BadInput("lists required")
+    if not all(valid_nonempty(x) for x in (body["feed_token"], body["scanner_token"], body["ops_token"])):
+        raise BadInput("token required")
+    teams = {}
+    tokens = {}
+    used = set()
+    for row in body["teams"]:
+        exact(row, {"team_id", "token"})
+        if not valid_id(row["team_id"]) or not valid_nonempty(row["token"]):
+            raise BadInput("invalid team")
+        if row["team_id"] in teams or row["token"] in used:
+            raise BadInput("duplicate")
+        teams[row["team_id"]] = {"team_id": row["team_id"], "token": row["token"]}
+        tokens[row["token"]] = {"caller": "team:" + row["team_id"], "kind": "team", "team_id": row["team_id"]}
+        used.add(row["token"])
+    deployments = {}
+    for row in body["deployments"]:
+        exact(row, {"deployment_id", "team_id", "criticality", "windows"})
+        if not valid_id(row["deployment_id"]) or row["deployment_id"] in deployments:
+            raise BadInput("invalid deployment")
+        if row["team_id"] not in teams or not is_int(row["criticality"]) or not 1 <= row["criticality"] <= 5:
+            raise BadInput("invalid deployment")
+        if not isinstance(row["windows"], list) or not row["windows"] or len(set(row["windows"])) != len(row["windows"]):
+            raise BadInput("invalid windows")
+        if not all(is_int(x) and 0 <= x <= 6 for x in row["windows"]):
+            raise BadInput("invalid windows")
+        deployments[row["deployment_id"]] = {
+            "deployment_id": row["deployment_id"], "team_id": row["team_id"],
+            "criticality": row["criticality"], "windows": list(row["windows"]),
+            "packages": {}, "last_scan_day": None,
+            "changes": [{"day": 0, "criticality": row["criticality"], "windows": list(row["windows"])}],
+            "scans": [], "freezes": [],
+        }
+    for role, token in (("feed", body["feed_token"]), ("scanner", body["scanner_token"]), ("ops", body["ops_token"])):
+        if token in used:
+            raise BadInput("duplicate token")
+        tokens[token] = {"caller": role, "kind": role}
+        used.add(token)
+    return {
+        "producer": producer, "teams": teams, "deployments": deployments,
+        "tokens": tokens, "used_tokens": sorted(used), "releases": {},
+        "advisories": {}, "open_exposures": {}, "exposure_events": [],
+        "plans": {}, "highest_day": 0, "idempotency": {}, "stage": 2,
+    }
+
+
+class Exposure:
+    def __init__(self, path: str):
+        self.path = path
+        self.producer_path = path + ".producer"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.exists(self.producer_path):
+            with open(self.producer_path, "r", encoding="utf-8") as f:
+                self.producer = f.read().strip()
+        else:
+            self.producer = secrets.token_hex(24)
+            tmp = self.producer_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(self.producer)
+            os.replace(tmp, self.producer_path)
+        self.lock = threading.RLock()
+        self.state = self._load()
+
+    def _load(self) -> dict:
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            if state.get("producer") != self.producer:
+                raise ValueError
+            return state
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return reset_state({"teams": [], "deployments": [], "feed_token": "feed", "scanner_token": "scanner", "ops_token": "ops"}, self.producer)
+
+    def save(self) -> None:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.state, f, separators=(",", ":"), sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def response(self, status: int, body: dict | None = None) -> tuple[int, dict | None]:
+        return status, body
+
+    def auth(self, headers, allowed: set[str] | None = None):
+        raw = headers.get("Authorization")
+        m = TOKEN_RE.fullmatch(raw or "")
+        if not m or m.group(1) not in self.state["tokens"]:
+            return None, err("unauthenticated", "missing or unknown token")
+        caller = self.state["tokens"][m.group(1)]["caller"]
+        role = caller.split(":", 1)[0]
+        if allowed is not None and role not in allowed:
+            return None, err("forbidden", "caller is not allowed")
+        return caller, None
+
+    def path_id(self, value: str) -> str:
+        if not valid_id(value):
+            raise BadInput("invalid id")
+        return value
+
+    def ecosystem(self, obj: dict) -> str:
+        eco = obj.get("ecosystem", "plain")
+        if eco not in ECOSYSTEMS:
+            raise BadInput("invalid ecosystem")
+        return eco
+
+    def release_for(self, ecosystem, package, text, *, require=False):
+        bucket = self.state["releases"].get(pkg_key(ecosystem, package), {})
+        key = json.dumps(version(ecosystem, text), separators=(",", ":"))
+        row = bucket.get(key)
+        if row is None and require:
+            raise KeyError(key)
+        return row
+
+    def release_items(self, ecosystem, package):
+        return list(self.state["releases"].get(pkg_key(ecosystem, package), {}).values())
+
+    def release_texts(self, ecosystem, package, *, usable=False):
+        rows = self.release_items(ecosystem, package)
+        if usable: rows = [r for r in rows if not r.get("yanked", False)]
+        return sorted(rows, key=lambda r: version(ecosystem, r["version"]))
+
+    def body(self, handler) -> dict:
+        raw_len = handler.headers.get("Content-Length")
+        try:
+            n = int(raw_len or "0")
+            raw = handler.rfile.read(n)
+            obj = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            raise BadInput("malformed JSON")
+        if not isinstance(obj, dict):
+            raise BadInput("object required")
+        return obj
+
+    def key(self, headers) -> str:
+        k = headers.get("Idempotency-Key")
+        if not isinstance(k, str) or not 1 <= len(k) <= 200:
+            raise BadInput("invalid idempotency key")
+        return k
+
+    def idem_start(self, caller, key, method, path, body):
+        records = self.state.setdefault("idempotency", {}).setdefault(caller, {})
+        digest = json.dumps(body, separators=(",", ":"), sort_keys=True)
+        prior = records.get(key)
+        if prior is not None:
+            if prior["method"] == method and prior["path"] == path and prior["body"] == digest:
+                return prior["status"], prior["response"], True
+            return err("idempotency_key_reuse", "key was used for another request")[0], err("idempotency_key_reuse", "key was used for another request")[1], True
+        return None
+
+    def idem_finish(self, caller, key, method, path, body, answer):
+        status, payload = answer
+        self.state.setdefault("idempotency", {}).setdefault(caller, {})[key] = {
+            "method": method, "path": path,
+            "body": json.dumps(body, separators=(",", ":"), sort_keys=True),
+            "status": status, "response": payload,
+        }
+        self.save()
+        return answer
+
+    def stale(self, day: int) -> bool:
+        return day < self.state["highest_day"]
+
+    def accept_day(self, day: int) -> None:
+        if day > self.state["highest_day"]:
+            self.state["highest_day"] = day
+
+    def validate_day(self, body: dict) -> int:
+        if "day" not in body or not is_int(body["day"]) or body["day"] < 0:
+            raise BadInput("invalid day")
+        return body["day"]
+
+    def ranges(self, rs, ecosystem="plain") -> list[dict]:
+        if not isinstance(rs, list) or not 1 <= len(rs) <= 10:
+            raise BadInput("invalid ranges")
+        return [range_obj(r, ecosystem) for r in rs]
+
+    def attr_at(self, dep: dict, day: int) -> tuple[int, list[int]]:
+        selected = dep["changes"][0]
+        for row in dep["changes"]:
+            if row["day"] <= day and row["day"] >= selected["day"]:
+                selected = row
+        return selected["criticality"], selected["windows"]
+
+    def reconcile(self, day: int, only: str | None = None) -> None:
+        deps = [only] if only is not None else list(self.state["deployments"])
+        for did in deps:
+            dep = self.state["deployments"].get(did)
+            if dep is None:
+                continue
+            held = {}
+            for aid, adv in self.state["advisories"].items():
+                pkey = pkg_key(adv.get("ecosystem", "plain"), adv["package"])
+                running = dep["packages"].get(pkey)
+                if running is not None and inside(adv.get("ecosystem", "plain"), running, adv["ranges"]):
+                    held[aid] = running
+            for key in list(self.state["open_exposures"]):
+                if key.startswith(did + "\x00") and key.split("\x00", 1)[1] not in held:
+                    aid = key.split("\x00", 1)[1]
+                    for event in reversed(self.state["exposure_events"]):
+                        if event["deployment_id"] == did and event["advisory_id"] == aid and event.get("closed_day") is None:
+                            event["closed_day"] = day
+                            break
+                    del self.state["open_exposures"][key]
+            for aid, running in held.items():
+                key = did + "\x00" + aid
+                if key in self.state["open_exposures"]:
+                    self.state["open_exposures"][key]["version"] = running
+                else:
+                    adv = self.state["advisories"][aid]
+                    row = {"deployment_id": did, "advisory_id": aid, "ecosystem": adv.get("ecosystem", "plain"), "package": adv["package"],
+                           "version": running, "opened_day": day}
+                    self.state["open_exposures"][key] = row
+                    self.state["exposure_events"].append({**row, "closed_day": None})
+
+    def exposure_rows(self, deployment_filter=None):
+        rows = []
+        now = self.state["highest_day"]
+        for row in self.state["open_exposures"].values():
+            if deployment_filter is not None and row["deployment_id"] != deployment_filter:
+                continue
+            adv = self.state["advisories"][row["advisory_id"]]
+            due = fix_by(row["opened_day"], adv["severity"])
+            rows.append({"deployment_id": row["deployment_id"], "advisory_id": row["advisory_id"],
+                         "ecosystem": row.get("ecosystem", adv.get("ecosystem", "plain")), "package": row["package"], "version": row["version"],
+                         "opened_day": row["opened_day"], "fix_by": due,
+                         "exploited": adv["exploited_day"] is not None,
+                         "overdue": now > due})
+        return sorted(rows, key=lambda x: (x["deployment_id"], x["advisory_id"]))
+
+    def deployment_json(self, dep: dict) -> dict:
+        return {"deployment_id": dep["deployment_id"], "team_id": dep["team_id"],
+                "criticality": dep["criticality"], "windows": list(dep["windows"]),
+                "packages": [{"ecosystem": p.split("\x00", 1)[0], "package": p.split("\x00", 1)[1], "version": v} for p, v in sorted(dep["packages"].items())],
+                "last_scan_day": dep["last_scan_day"]}
+
+    def finish_mutation(self, caller, key, method, path, body, status, payload, day=None):
+        if status in (200, 201) and day is not None:
+            self.accept_day(day)
+        return self.idem_finish(caller, key, method, path, body, (status, payload))
+
+    def reset(self, body):
+        self.state = reset_state(body, self.producer)
+        self.save()
+
+    def import_state(self, doc):
+        if not isinstance(doc, dict) or doc.get("format") not in ("exposure-stage1-v1", "exposure-stage2-v1"):
+            raise BadInput("foreign export")
+        state = doc.get("state")
+        if not isinstance(state, dict) or not isinstance(doc.get("signature"), str):
+            raise BadInput("invalid export")
+        if doc["format"] == "exposure-stage2-v1":
+            canonical = json.dumps(state, separators=(",", ":"), sort_keys=True)
+            expected = hashlib.sha256((self.producer + canonical).encode()).hexdigest()
+            if not secrets.compare_digest(doc["signature"], expected): raise BadInput("foreign export")
+        elif not re.fullmatch(r"[0-9a-f]{64}", doc["signature"]):
+            raise BadInput("foreign export")
+        required = {"teams", "deployments", "tokens", "used_tokens", "releases", "advisories", "open_exposures", "exposure_events", "plans", "highest_day", "idempotency"}
+        if not required.issubset(state):
+            raise BadInput("invalid export")
+        if not is_int(state["highest_day"]) or state["highest_day"] < 0:
+            raise BadInput("invalid export")
+        restored = json_copy(state)
+        if doc["format"] == "exposure-stage1-v1":
+            # Stage 1 exports use package names as keys. Migrate them to the
+            # ecosystem-qualified representation while retaining completed
+            # idempotency responses byte-for-byte.
+            releases = {}
+            for package, versions in restored.get("releases", {}).items():
+                bucket = {}
+                for text, day in versions.items():
+                    canon = json.dumps(version("plain", text), separators=(",", ":"))
+                    bucket[canon] = {"ecosystem": "plain", "package": package, "version": text, "day": day, "yanked": False}
+                releases[pkg_key("plain", package)] = bucket
+            restored["releases"] = releases
+            for dep in restored.get("deployments", {}).values():
+                dep["packages"] = {pkg_key("plain", p): v for p, v in dep.get("packages", {}).items()}
+                dep.setdefault("freezes", [])
+            for adv in restored.get("advisories", {}).values():
+                adv.setdefault("ecosystem", "plain")
+            for row in restored.get("open_exposures", {}).values():
+                row.setdefault("ecosystem", "plain")
+            for row in restored.get("exposure_events", []):
+                row.setdefault("ecosystem", "plain")
+            for plan in restored.get("plans", {}).values():
+                for upgrade in plan.get("upgrades", []): upgrade.setdefault("ecosystem", "plain")
+        restored["stage"] = 2
+        restored["producer"] = self.producer
+        self.state = restored
+        self.save()
+
+    def export(self):
+        state = json_copy(self.state)
+        state.pop("producer", None)
+        canonical = json.dumps(state, separators=(",", ":"), sort_keys=True)
+        return {"format": "exposure-stage2-v1", "signature": hashlib.sha256((self.producer + canonical).encode()).hexdigest(), "state": state}
+
+    def validate_route_body(self, path, special, body):
+        """Validate the complete request shape before idempotency lookup.
+
+        The contract deliberately puts body validation before repeated-key handling;
+        keeping this side-effect-free pass separate makes that ordering explicit.
+        """
+        if path == "/releases":
+            if set(body) - {"ecosystem", "package", "version", "day"} or not {"package", "version", "day"}.issubset(body): raise BadInput("unexpected fields")
+            eco = self.ecosystem(body)
+            if not valid_package(body["package"]): raise BadInput("invalid package")
+            version(eco, body["version"]); self.validate_day(body); return
+        if path == "/advisories":
+            if set(body) - {"ecosystem", "advisory_id", "package", "ranges", "severity", "likelihood", "day"} or not {"advisory_id", "package", "ranges", "severity", "likelihood", "day"}.issubset(body): raise BadInput("unexpected fields")
+            eco = self.ecosystem(body)
+            self.path_id(body["advisory_id"])
+            if not valid_package(body["package"]): raise BadInput("invalid package")
+            self.ranges(body["ranges"], eco)
+            if not is_int(body["severity"]) or not 0 <= body["severity"] <= 100 or not is_int(body["likelihood"]) or not 0 <= body["likelihood"] <= 1000: raise BadInput("invalid severity")
+            self.validate_day(body); return
+        if special == "exploited":
+            exact(body, {"day"}); self.validate_day(body); return
+        if special == "scans":
+            exact(body, {"day", "packages"}); self.validate_day(body)
+            if not isinstance(body["packages"], list): raise BadInput("invalid packages")
+            seen = set()
+            for row in body["packages"]:
+                if set(row) - {"ecosystem", "package", "version"} or not {"package", "version"}.issubset(row): raise BadInput("unexpected fields")
+                eco = self.ecosystem(row)
+                pkey = pkg_key(eco, row["package"])
+                if not valid_package(row["package"]) or pkey in seen: raise BadInput("duplicate package")
+                version(eco, row["version"]); seen.add(pkey)
+            return
+        if special == "changes":
+            if set(body) - {"day", "criticality", "windows"} or "day" not in body or ("criticality" not in body and "windows" not in body): raise BadInput("invalid change")
+            self.validate_day(body)
+            if "criticality" in body and (not is_int(body["criticality"]) or not 1 <= body["criticality"] <= 5): raise BadInput("invalid criticality")
+            if "windows" in body and (not isinstance(body["windows"], list) or not body["windows"] or len(set(body["windows"])) != len(body["windows"]) or not all(is_int(x) and 0 <= x <= 6 for x in body["windows"])): raise BadInput("invalid windows")
+            return
+        if path == "/tokens":
+            if set(body) - {"role", "team_id", "token", "day"} or "token" not in body or "day" not in body: raise BadInput("invalid token body")
+            if "role" in body:
+                if body["role"] not in ("feed", "scanner") or "team_id" in body: raise BadInput("invalid role")
+            elif "team_id" in body:
+                if not valid_id(body["team_id"]): raise BadInput("invalid team")
+            else: raise BadInput("target required")
+            if not valid_nonempty(body["token"]): raise BadInput("token required")
+            self.validate_day(body); return
+        if path == "/plans":
+            exact(body, {"day", "slots"}); self.validate_day(body)
+            if not is_int(body["slots"]) or not 0 <= body["slots"] <= 1000: raise BadInput("invalid slots")
+            return
+        if path == "/yanks":
+            if set(body) - {"ecosystem", "package", "version", "day"} or not {"package", "version", "day"}.issubset(body): raise BadInput("unexpected fields")
+            eco = self.ecosystem(body)
+            if not valid_package(body["package"]): raise BadInput("invalid package")
+            version(eco, body["version"]); self.validate_day(body); return
+        if path == "/freezes":
+            exact(body, {"deployment_id", "from", "until", "day"})
+            self.path_id(body["deployment_id"]); day = self.validate_day(body)
+            if not is_int(body["from"]) or not is_int(body["until"]) or body["from"] < day or body["until"] < body["from"]: raise BadInput("invalid freeze")
+            return
+        raise BadInput("unknown endpoint")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Exposure/2"
+    protocol_version = "HTTP/1.1"
+
+    @property
+    def app(self) -> Exposure:
+        return self.server.app  # type: ignore[attr-defined]
+
+    def log_message(self, *_args):
+        return
+
+    def send(self, status: int, payload=None):
+        data = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+        self.send_response(status)
+        if payload is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def fail(self, e: Exception):
+        self.send(*err("validation_failed", str(e) or "validation failed"))
+
+    def dashboard(self):
+        html = """<!doctype html><html><head><meta charset=utf-8><title>Exposure</title></head><body>
+<label>Ops token <input data-testid="dashboard-token" type="text"></label><button data-testid="dashboard-open">Open</button><button data-testid="dashboard-refresh" hidden>Refresh</button>
+<div data-testid="dashboard-error" hidden></div><main data-testid="fleet" hidden>
+<section><span data-testid="summary-day"></span><span data-testid="summary-open-exposures"></span><span data-testid="summary-overdue"></span><span data-testid="summary-exploited-open"></span><span data-testid="summary-risk"></span></section>
+<label>Ecosystem <select data-testid="exposures-ecosystem"><option value="">all</option><option value="plain">plain</option><option value="wren">wren</option><option value="heron">heron</option><option value="crane">crane</option></select></label><div data-testid="exposures"></div></main>
+<script>
+(()=>{const $=s=>document.querySelector('[data-testid="'+s+'"]'), token=$('dashboard-token'), open=$('dashboard-open'), refresh=$('dashboard-refresh'), error=$('dashboard-error'), fleet=$('fleet'), select=$('exposures-ecosystem'), names=['day','open-exposures','overdue','exploited-open','risk'];
+function row(e){const id='exposure-'+e.deployment_id+'/'+e.advisory_id, d=document.createElement('div');d.dataset.testid=id; let p=document.createElement('span');p.dataset.testid=id+'-package';p.textContent=e.ecosystem+' '+e.package;d.append(p); let v=document.createElement('span');v.dataset.testid=id+'-version';v.textContent=e.version;d.append(v);let due=document.createElement('span');due.dataset.testid=id+'-due';due.textContent=e.fix_by;d.append(due);let st=document.createElement('span');st.dataset.testid=id+'-state';st.textContent=e.exploited?'exploited':e.overdue?'overdue':'open';d.append(st);return d}
+async function load(){const t=token.value, h={'Authorization':'Bearer '+t}; const s=await fetch('/summary',{headers:h}); if(!s.ok){error.hidden=false;error.textContent='invalid operations token';fleet.hidden=true;refresh.hidden=true;return} error.hidden=true;fleet.hidden=false;refresh.hidden=false;const sum=await s.json(); for(const n of names) $('summary-'+n).textContent=sum[n.replaceAll('-','_')]; const q=select.value?('?ecosystem='+encodeURIComponent(select.value)):'';const x=await fetch('/exposures'+q,{headers:h});const body=await x.json();const box=$('exposures');box.replaceChildren(...body.exposures.slice(0,50).map(row));}
+open.onclick=load;refresh.onclick=load;select.onchange=load;})();
+</script></body></html>"""
+        data = html.encode()
+        self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(data))); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(data)
+
+    def do_GET(self):  # noqa: C901
+        with self.app.lock:
+            parts = urlsplit(self.path)
+            path = parts.path
+            try:
+                if path == "/health":
+                    return self.send(200, {"status": "ok"})
+                if path == "/dashboard":
+                    return self.dashboard()
+                if path == "/_test/export":
+                    return self.send(200, self.app.export())
+                if path == "/summary":
+                    caller, failure = self.app.auth(self.headers, {"ops"})
+                    if failure: return self.send(*failure)
+                    now = self.app.state["highest_day"]
+                    rows = self.app.exposure_rows()
+                    risk = overdue = exploited = 0
+                    for row in rows:
+                        adv = self.app.state["advisories"][row["advisory_id"]]
+                        dep = self.app.state["deployments"][row["deployment_id"]]
+                        criticality, _ = self.app.attr_at(dep, now)
+                        risk += criticality * adv["severity"] * (10 if adv["exploited_day"] is not None and adv["exploited_day"] <= now else 1) * (5 if now > row["fix_by"] else 1)
+                        overdue += int(row["overdue"])
+                        exploited += int(row["exploited"])
+                    return self.send(200, {"day": now, "open_exposures": len(rows), "overdue": overdue, "exploited_open": exploited, "risk": risk})
+                if path == "/exposures":
+                    caller, failure = self.app.auth(self.headers, {"ops", "team"})
+                    if failure: return self.send(*failure)
+                    q = parse_qs(parts.query, keep_blank_values=True)
+                    if any(len(v) != 1 for v in q.values()) or set(q) - {"deployment_id", "limit", "after", "ecosystem"}:
+                        raise BadInput("invalid query")
+                    eco_filter = q.get("ecosystem", [None])[0]
+                    if eco_filter is not None and eco_filter not in ECOSYSTEMS: raise BadInput("invalid ecosystem")
+                    dep_filter = q.get("deployment_id", [None])[0]
+                    if dep_filter is not None:
+                        if not valid_id(dep_filter) or dep_filter not in self.app.state["deployments"]:
+                            return self.send(*err("not_found", "deployment not found"))
+                        if caller.startswith("team:") and self.app.state["deployments"][dep_filter]["team_id"] != caller[5:]:
+                            return self.send(*err("not_found", "deployment not found"))
+                    limit = int(q.get("limit", ["100"])[0]) if q.get("limit", ["100"])[0].isdigit() else -1
+                    if not 1 <= limit <= 500: raise BadInput("invalid limit")
+                    after = q.get("after", [None])[0]
+                    if after is not None:
+                        bits = after.split("/")
+                        if len(bits) != 2 or not valid_id(bits[0]) or not valid_id(bits[1]): raise BadInput("invalid after")
+                    rows = self.app.exposure_rows(dep_filter)
+                    if eco_filter is not None: rows = [x for x in rows if x["ecosystem"] == eco_filter]
+                    if caller.startswith("team:"):
+                        rows = [x for x in rows if self.app.state["deployments"][x["deployment_id"]]["team_id"] == caller[5:]]
+                    if after is not None:
+                        rows = [x for x in rows if (x["deployment_id"], x["advisory_id"]) > tuple(after.split("/"))]
+                    return self.send(200, {"exposures": rows[:limit], "has_more": len(rows) > limit})
+                if path.startswith("/deployments/") and path.count("/") == 2:
+                    caller, failure = self.app.auth(self.headers, {"ops", "team"})
+                    if failure: return self.send(*failure)
+                    did = self.app.path_id(path.split("/")[2])
+                    dep = self.app.state["deployments"].get(did)
+                    if dep is None or (caller.startswith("team:") and dep["team_id"] != caller[5:]):
+                        return self.send(*err("not_found", "deployment not found"))
+                    return self.send(200, {"deployment": self.app.deployment_json(dep)})
+                if path.startswith("/advisories/") and path.count("/") == 2:
+                    caller, failure = self.app.auth(self.headers, {"ops"})
+                    if failure: return self.send(*failure)
+                    aid = self.app.path_id(path.split("/")[2])
+                    adv = self.app.state["advisories"].get(aid)
+                    if adv is None: return self.send(*err("not_found", "advisory not found"))
+                    return self.send(200, {"advisory": adv})
+                return self.send(*err("not_found", "unknown endpoint"))
+            except BadInput as e:
+                return self.fail(e)
+            except (ValueError, TypeError):
+                return self.fail(BadInput("invalid request"))
+
+    def do_POST(self):  # noqa: C901, PLR0912, PLR0915
+        with self.app.lock:
+            parts = urlsplit(self.path)
+            path = parts.path
+            try:
+                if path == "/_test/reset":
+                    body = self.app.body(self)
+                    self.app.reset(body)
+                    return self.send(204)
+                if path == "/_test/import":
+                    body = self.app.body(self)
+                    self.app.import_state(body)
+                    return self.send(204)
+                routes = {
+                    "/releases": {"feed"}, "/advisories": {"feed"}, "/plans": {"ops"},
+                    "/tokens": {"ops"}, "/yanks": {"feed"}, "/freezes": {"team", "ops"},
+                }
+                special = None
+                if path.startswith("/advisories/") and path.endswith("/exploited") and path.count("/") == 3:
+                    special = "exploited"
+                elif path.startswith("/deployments/") and path.endswith("/scans") and path.count("/") == 3:
+                    special = "scans"
+                elif path.startswith("/deployments/") and path.endswith("/changes") and path.count("/") == 3:
+                    special = "changes"
+                allowed = routes.get(path) or ({"feed"} if special == "exploited" else {"scanner"} if special == "scans" else {"ops"} if special == "changes" else None)
+                if allowed is None:
+                    return self.send(*err("not_found", "unknown endpoint"))
+                caller, failure = self.app.auth(self.headers, allowed)
+                if failure: return self.send(*failure)
+                path_id = None
+                if special:
+                    path_id = self.app.path_id(path.split("/")[2])
+                    if special == "scans" or special == "changes":
+                        if path_id not in self.app.state["deployments"]: return self.send(*err("not_found", "deployment not found"))
+                    elif path_id not in self.app.state["advisories"]: return self.send(*err("not_found", "advisory not found"))
+                body = self.app.body(self)
+                self.app.validate_route_body(path, special, body)
+                key = self.app.key(self.headers)
+                prior = self.app.idem_start(caller, key, "POST", path, body)
+                if prior is not None:
+                    return self.send(*prior[:2])
+
+                if path == "/releases":
+                    if set(body) - {"ecosystem", "package", "version", "day"} or not {"package", "version", "day"}.issubset(body): raise BadInput("unexpected fields")
+                    eco = self.app.ecosystem(body)
+                    if not valid_package(body["package"]): raise BadInput("invalid package")
+                    version(eco, body["version"]); day = self.app.validate_day(body)
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")[0:2]))
+                    pkg = self.app.state["releases"].setdefault(pkg_key(eco, body["package"]), {})
+                    rkey = json.dumps(version(eco, body["version"]), separators=(",", ":"))
+                    if rkey in pkg: answer = err("already_released")
+                    else:
+                        pkg[rkey] = {"ecosystem": eco, "package": body["package"], "version": body["version"], "day": day, "yanked": False}
+                        answer = (201, {"release": {"ecosystem": eco, "package": body["package"], "version": body["version"], "day": day}})
+                    return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, *answer, day=day if answer[0] == 201 else None))
+
+                if path == "/advisories":
+                    if set(body) - {"ecosystem", "advisory_id", "package", "ranges", "severity", "likelihood", "day"} or not {"advisory_id", "package", "ranges", "severity", "likelihood", "day"}.issubset(body): raise BadInput("unexpected fields")
+                    eco = self.app.ecosystem(body)
+                    aid = self.app.path_id(body["advisory_id"])
+                    if not valid_package(body["package"]): raise BadInput("invalid package")
+                    rs = self.app.ranges(body["ranges"], eco)
+                    if not is_int(body["severity"]) or not 0 <= body["severity"] <= 100 or not is_int(body["likelihood"]) or not 0 <= body["likelihood"] <= 1000: raise BadInput("invalid severity")
+                    day = self.app.validate_day(body)
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    if aid in self.app.state["advisories"]: answer = err("already_exists")
+                    else:
+                        adv = {"advisory_id": aid, "ecosystem": eco, "package": body["package"], "ranges": rs, "severity": body["severity"], "likelihood": body["likelihood"], "published_day": day, "exploited_day": None}
+                        self.app.state["advisories"][aid] = adv
+                        self.app.reconcile(day)
+                        answer = (201, {"advisory": adv})
+                    return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, *answer, day=day if answer[0] == 201 else None))
+
+                if path == "/yanks":
+                    if set(body) - {"ecosystem", "package", "version", "day"} or not {"package", "version", "day"}.issubset(body): raise BadInput("unexpected fields")
+                    eco = self.app.ecosystem(body)
+                    if not valid_package(body["package"]): raise BadInput("invalid package")
+                    version(eco, body["version"]); day = self.app.validate_day(body)
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    release = self.app.release_for(eco, body["package"], body["version"])
+                    if release is None: answer = err("unknown_release")
+                    elif release.get("yanked"): answer = err("already_yanked")
+                    else:
+                        release["yanked"] = True
+                        answer = (200, {"yank": {"ecosystem": eco, "package": body["package"], "version": release["version"], "day": day}})
+                    return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, *answer, day=day if answer[0] == 200 else None))
+
+                if path == "/freezes":
+                    exact(body, {"deployment_id", "from", "until", "day"})
+                    did = self.app.path_id(body["deployment_id"]); day = self.app.validate_day(body)
+                    if not is_int(body["from"]) or not is_int(body["until"]) or body["from"] < day or body["until"] < body["from"]: raise BadInput("invalid freeze")
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    dep = self.app.state["deployments"].get(did)
+                    if dep is None or (caller.startswith("team:") and dep["team_id"] != caller[5:]): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("not_found", "deployment not found")))
+                    freeze = {"deployment_id": did, "from": body["from"], "until": body["until"], "day": day}
+                    dep.setdefault("freezes", []).append(freeze)
+                    return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, 201, {"freeze": freeze}, day=day))
+
+                if special == "exploited":
+                    exact(body, {"day"}); day = self.app.validate_day(body)
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    adv = self.app.state["advisories"][path_id]
+                    if adv["exploited_day"] is not None: answer = err("already_exploited")
+                    else:
+                        adv["exploited_day"] = day; answer = (200, {"advisory": adv})
+                    return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, *answer, day=day if answer[0] == 200 else None))
+
+                if special == "scans":
+                    exact(body, {"day", "packages"}); day = self.app.validate_day(body)
+                    if not isinstance(body["packages"], list): raise BadInput("invalid packages")
+                    packages = {}
+                    for row in body["packages"]:
+                        if set(row) - {"ecosystem", "package", "version"} or not {"package", "version"}.issubset(row): raise BadInput("unexpected fields")
+                        eco = self.app.ecosystem(row); pkey = pkg_key(eco, row["package"])
+                        if not valid_package(row["package"]) or pkey in packages: raise BadInput("duplicate package")
+                        version(eco, row["version"]); packages[pkey] = row["version"]
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    for pkey, ver in packages.items():
+                        eco, pkg = pkey.split("\x00", 1)
+                        if self.app.release_for(eco, pkg, ver) is None:
+                            answer = err("unknown_release"); return self.send(*self.app.idem_finish(caller, key, "POST", path, body, answer))
+                    dep = self.app.state["deployments"][path_id]
+                    dep["packages"] = packages; dep["last_scan_day"] = day
+                    dep["scans"].append({"day": day, "packages": packages})
+                    self.app.reconcile(day, path_id)
+                    return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, 200, {"deployment": self.app.deployment_json(dep)}, day=day))
+
+                if special == "changes":
+                    if set(body) - {"day", "criticality", "windows"} or "day" not in body or ("criticality" not in body and "windows" not in body): raise BadInput("invalid change")
+                    day = self.app.validate_day(body)
+                    if "criticality" in body and (not is_int(body["criticality"]) or not 1 <= body["criticality"] <= 5): raise BadInput("invalid criticality")
+                    if "windows" in body and (not isinstance(body["windows"], list) or not body["windows"] or len(set(body["windows"])) != len(body["windows"]) or not all(is_int(x) and 0 <= x <= 6 for x in body["windows"])): raise BadInput("invalid windows")
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    dep = self.app.state["deployments"][path_id]
+                    crit = body.get("criticality", dep["criticality"]); wins = body.get("windows", dep["windows"])
+                    dep["criticality"], dep["windows"] = crit, list(wins)
+                    dep["changes"].append({"day": day, "criticality": crit, "windows": list(wins)})
+                    return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, 200, {"deployment": self.app.deployment_json(dep)}, day=day))
+
+                if path == "/tokens":
+                    if set(body) - {"role", "team_id", "token", "day"} or "token" not in body or "day" not in body: raise BadInput("invalid token body")
+                    target = None
+                    if "role" in body:
+                        if body["role"] not in ("feed", "scanner") or "team_id" in body: raise BadInput("invalid role")
+                        target = body["role"]
+                    elif "team_id" in body:
+                        if not valid_id(body["team_id"]): raise BadInput("invalid team")
+                        target = "team:" + body["team_id"]
+                    else: raise BadInput("target required")
+                    if not valid_nonempty(body["token"]): raise BadInput("token required")
+                    day = self.app.validate_day(body)
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    if target.startswith("team:") and target[5:] not in self.app.state["teams"]: return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("not_found", "team not found")))
+                    if body["token"] in self.app.state["used_tokens"]: return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("token_taken")))
+                    old = next((t for t, v in self.app.state["tokens"].items() if v["caller"] == target), None)
+                    if old is None: return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("not_found", "caller not found")))
+                    del self.app.state["tokens"][old]; self.app.state["tokens"][body["token"]] = {"caller": target, "kind": target.split(":", 1)[0], **({"team_id": target[5:]} if target.startswith("team:") else {})}; self.app.state["used_tokens"].append(body["token"])
+                    return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, 200, {"token": ({"team_id": target[5:], "day": day} if target.startswith("team:") else {"role": target, "day": day})}, day=day))
+
+                if path == "/plans":
+                    exact(body, {"day", "slots"}); day = self.app.validate_day(body)
+                    if not is_int(body["slots"]) or not 0 <= body["slots"] <= 1000: raise BadInput("invalid slots")
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    if str(day) in self.app.state["plans"]: answer = err("already_planned")
+                    else:
+                        exposures = self.app.exposure_rows()
+                        ranked = []
+                        for row in exposures:
+                            dep = self.app.state["deployments"][row["deployment_id"]]
+                            crit, wins = self.app.attr_at(dep, day)
+                            if day % 7 not in wins: continue
+                            if any(f["from"] <= day <= f["until"] for f in dep.get("freezes", [])): continue
+                            adv = self.app.state["advisories"][row["advisory_id"]]
+                            eco = row.get("ecosystem", adv.get("ecosystem", "plain"))
+                            pkey = pkg_key(eco, row["package"])
+                            current = dep["packages"].get(pkey)
+                            if current is None: continue
+                            targets = [r for r in self.app.release_texts(eco, row["package"], usable=True) if version(eco, r["version"]) > version(eco, current) and not inside(eco, r["version"], adv["ranges"])]
+                            if not targets: continue
+                            weight = crit * adv["severity"] * (10 if adv["exploited_day"] is not None and adv["exploited_day"] <= day else 1) * (5 if day > row["fix_by"] else 1)
+                            ranked.append(( -weight, row["deployment_id"], row["advisory_id"], eco, row["package"], min(targets, key=lambda r: version(eco, r["version"]))))
+                        ranked.sort()
+                        upgrades = []; used_packages = set(); slot_targets = set()
+                        for _, did, _, eco, pkg, target in ranked:
+                            if (did, eco, pkg) in used_packages: continue
+                            group = (eco, pkg, json.dumps(version(eco, target["version"]), separators=(",", ":")), did if eco == "plain" else "shared")
+                            slot_cost = 1 if eco != "plain" else 1
+                            if group not in slot_targets and len(slot_targets) + slot_cost > body["slots"]: continue
+                            upgrades.append({"deployment_id": did, "ecosystem": eco, "package": pkg, "version": target["version"]})
+                            used_packages.add((did, eco, pkg)); slot_targets.add(group)
+                        plan = {"day": day, "slots": body["slots"], "upgrades": upgrades}
+                        self.app.state["plans"][str(day)] = plan
+                        answer = (201, {"plan": plan})
+                    return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, *answer, day=day if answer[0] == 201 else None))
+                return self.send(*err("not_found", "unknown endpoint"))
+            except BadInput as e:
+                return self.fail(e)
+            except (ValueError, TypeError):
+                return self.fail(BadInput("invalid request"))
+
+
+def main():
+    port = int(os.environ.get("PORT", "8000"))
+    path = os.environ.get("STATE_PATH", "/data/state.json")
+    app = Exposure(path)
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server.app = app  # type: ignore[attr-defined]
+    server.daemon_threads = True
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

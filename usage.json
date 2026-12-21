@@ -1,6 +1,6 @@
 {
   "workspace": "/home/rlopez/band-work/official/result",
-  "sessions": 3,
+  "sessions": 8,
   "models": {
     "gpt-5.6-luna": {
       "input": 555382,
@@ -10,6 +10,15 @@
       "first": "2026-12-21T14:48:40.867Z",
       "last": "2026-12-21T15:27:14.503Z",
       "sessions": 3
+    },
+    "QuantTrio/Qwen3-Coder-30B-A3B-Instruct-AWQ": {
+      "input": 189895,
+      "cache_write": 0,
+      "cache_read": 2591680,
+      "output": 13646,
+      "first": "2026-12-21T15:54:00.294Z",
+      "last": "2026-12-21T16:04:50.956Z",
+      "sessions": 5
     }
   }
 }
