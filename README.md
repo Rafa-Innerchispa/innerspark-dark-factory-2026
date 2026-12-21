@@ -3,7 +3,7 @@
 Official entry to the **Starfield Labs × BAND Dark Factory Hackathon 2026**, track **Exposure**.
 
 - **Team:** Rafael López (`@rafagye`), competing solo under the team **InnerSpark Dark Factory** (invite-only, one member).
-- **Factory:** the three original remote Codex seats — **Lead Server**, **Builder Server**, **Reviewer Server** — plus **Local Reviewer**, a fourth BAND seat running Codex against a local Qwen3-Coder model on inneros-5 through vLLM. The local seat was added after the deadline extension to continue verification without spending more ChatGPT/Codex credits.
+- **Factory:** the three original remote Codex seats — **Lead Server**, **Builder Server**, **Reviewer Server** — plus **Local Reviewer** and **Local Builder**, two BAND seats running Codex against a local Qwen3-Coder model on inneros-5 through vLLM. Local Reviewer accepted Stage 2. Local Builder was added for a Stage 3 attempt; it did not produce a committed deliverable, as disclosed below.
 - **Stages submitted:** `stage-1/` and `stage-2/`.
 - **Public repository:** https://github.com/Rafa-Innerchispa/innerspark-dark-factory-2026
 
@@ -103,3 +103,4 @@ On Stage 2, Builder Server's own host and isolated runs passed Stage 1 8/8 and S
 - **Local model operating limits:** Qwen3-Coder has a 32K window and repeatedly auto-compacted when given the entire Stage 1+2 specification at once. The operator reset its conversation and assigned short verification steps. It executed the harness commands itself; it did not perform a fully autonomous multi-hour code audit. This limitation is part of the factory record, not hidden.
 - **Host harness environment:** Reviewer's plain system `python3` lacked `pytest`, so its host-mode collection failed and is preserved. Isolated Docker verification, which is how judging runs, passed; Builder's host run with the prepared `.venv` also passed.
 - **One process deviation:** during a broad tooling lookup, Reviewer's `rg` output exposed a few lines from a later-stage spec before Stage 1 closed. They were not used in code, requirements, or handoffs; the room log is unedited and the deviation is disclosed in `FACTORY.md`.
+- **Stage 3 attempt did not complete:** after Stages 1–2 were published, a separate `@rafagye/builder-local` seat was created with the same zero-credit local Qwen route and assigned Stage 3 in a separate clone. It read the Stage 3 spec and copied `stage-2/` to an untracked `stage-3/`, but its 32K context compacted and it looped over inspection without changing the implementation or committing/pushing. The operator interrupted it. The public tree remains exactly Stages 1–2; the untracked experimental copy is not submitted or claimed. Stages 3–4 remain incomplete.
