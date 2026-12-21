@@ -465,17 +465,17 @@ class Handler(BaseHTTPRequestHandler):
                         rows = [x for x in rows if (x["deployment_id"], x["advisory_id"]) > tuple(after.split("/"))]
                     return self.send(200, {"exposures": rows[:limit], "has_more": len(rows) > limit})
                 if path.startswith("/deployments/") and path.count("/") == 2:
-                    did = self.app.path_id(path.split("/")[2])
                     caller, failure = self.app.auth(self.headers, {"ops", "team"})
                     if failure: return self.send(*failure)
+                    did = self.app.path_id(path.split("/")[2])
                     dep = self.app.state["deployments"].get(did)
                     if dep is None or (caller.startswith("team:") and dep["team_id"] != caller[5:]):
                         return self.send(*err("not_found", "deployment not found"))
                     return self.send(200, {"deployment": self.app.deployment_json(dep)})
                 if path.startswith("/advisories/") and path.count("/") == 2:
-                    aid = self.app.path_id(path.split("/")[2])
                     caller, failure = self.app.auth(self.headers, {"ops"})
                     if failure: return self.send(*failure)
+                    aid = self.app.path_id(path.split("/")[2])
                     adv = self.app.state["advisories"].get(aid)
                     if adv is None: return self.send(*err("not_found", "advisory not found"))
                     return self.send(200, {"advisory": adv})
