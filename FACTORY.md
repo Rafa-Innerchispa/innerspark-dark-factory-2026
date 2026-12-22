@@ -170,26 +170,27 @@ The shipped Stage 1 suite is explicitly only a sample of the graded suite (the g
 
 ## 8. Measured time and model spend
 
-`usage.json` was generated with both actual Codex homes explicitly:
+`usage.json` was regenerated for this builder-local workspace with the actual Codex homes explicitly:
 
 ```sh
-.venv/bin/python -m harness usage /home/rlopez/band-work/official/result \
+.venv/bin/python -m harness usage /home/rlopez/band-work/official/builder-local-workspace \
   --home /home/rlopez/band-work/provider \
-  --home /home/rlopez/band-work/local-provider --out usage.json
+  --home /home/rlopez/band-work/local-provider \
+  --home /home/rlopez/band-work/local-builder-fast \
+  --home /home/rlopez/band-work/local-builder-p1 --out usage.json
 ```
 
-It counted **8 seat sessions** that name the result workspace. No transcript is exported by this command.
+It counted **17 Codex sessions** that name this builder-local workspace: 2 `gpt-5.6-luna` sessions and 15 local-Qwen sessions. No transcript is exported by this command. This measures Codex session logs from the listed homes; it does **not** count direct operator calls to the local Qwen `/v1/chat/completions` endpoint.
 
 | Model | Input tokens (uncached) | Cache reads | Output tokens | Sessions |
 |---|---:|---:|---:|---:|
-| `gpt-5.6-luna` (ChatGPT-backed) | 555,382 | 38,296,842 | 110,033 | 3 |
-| `QuantTrio/Qwen3-Coder-30B-A3B-Instruct-AWQ` (local vLLM) | 189,895 | 2,591,680 | 13,646 | 5 |
+| `gpt-5.6-luna` (ChatGPT-backed) | 1,367,342 | 84,984,391 | 192,286 | 2 |
+| `QuantTrio/Qwen3-Coder-30B-A3B-Instruct-AWQ` (local vLLM) | 860,968 | 16,573,600 | 76,602 | 15 |
 
-- **Original paid-seat window:** `14:48:40–15:27:14 UTC`, 38m33s from first to last counted ChatGPT-backed seat message. This includes Stage 1 implementation/review/fix, Stage 2 implementation and Builder self-checks, plus the pause. It is wall-clock collaboration time, not billed compute time.
-- **Local continuation window:** `15:54:00–16:04:50 UTC`, about 10m51s of counted local-Qwen sessions, including resets, failed/looping attempts and the successful harness. The overall project elapsed time is longer than either window.
+- **Session-log spans:** the regenerated file records `gpt-5.6-luna` sessions from `2026-12-21T14:50:26.596Z` through `2026-12-22T03:09:27.165Z`, and local-Qwen sessions from `2026-12-21T19:42:23.109Z` through `2026-12-22T02:29:13.058Z`. These are log spans, not billed compute time or continuous seat runtime.
 - **Host:** `inneros-4`, Ubuntu, Python `3.12.3`, Docker `29.1.3`. The first isolated runner build was slow enough to hit a tool time bound once; later runs reused the runner image. Local inference ran on the existing vLLM service on `inneros-5`; the tiny Chat/Responses compatibility probes and Local Reviewer calls used that shared GPU service.
-- **Monetary interpretation:** the organisers' supplied `PRICES` table has no row for either `gpt-5.6-luna` or the local Qwen id, so both are **unpriced** in `usage.json`. The original ChatGPT-backed sessions record 110,033 output tokens, 555,382 uncached input tokens and 38,296,842 cache-read tokens. Those include the Stage 2 implementation attempt before the pause. No dollar figure or remaining Codex credit balance is known or invented.
-- **Local-model cost:** the 13,646 local output tokens and associated inputs consumed no ChatGPT/Codex or Nexus credits. They are not “free” in an absolute sense: they use hardware, electricity and a pre-existing vLLM service on inneros-5. The harness does not monetise those resources, and this document does not invent a saving or tariff.
+- **Monetary interpretation:** the organisers' supplied `PRICES` table has no row for either `gpt-5.6-luna` or the local Qwen id, so both are **unpriced** in `usage.json`. The counted ChatGPT-backed sessions record 192,286 output tokens, 1,367,342 uncached input tokens and 84,984,391 cache-read tokens. No dollar figure or remaining Codex credit balance is known or invented.
+- **Local-model cost:** the counted local-Qwen sessions record 76,602 output tokens, 860,968 uncached input tokens and 16,573,600 cache-read tokens. They are not “free” in an absolute sense: they use hardware, electricity and a pre-existing vLLM service on inneros-5. Direct operator `/v1/chat/completions` calls are excluded from these counts. The harness does not monetise either route, and this document does not invent a saving or tariff.
 - **Provider decision:** the original three seats already had a working ChatGPT-backed configuration. When Rafael restricted further Codex usage, the operator used the local Qwen route for Stage 3. Rafael later explicitly authorized Nexus, which Builder Server used for Stage 4. No monetary amount, credit balance or saving is claimed; the supplied harness does not price these model routes.
 
 ## 9. Honest limits and residual risks
