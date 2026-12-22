@@ -3,7 +3,7 @@
 Official entry to the **Starfield Labs × BAND Dark Factory Hackathon 2026**, track **Exposure**.
 
 - **Team:** Rafael López (`@rafagye`), competing solo under the team **InnerSpark Dark Factory** (invite-only, one member).
-- **Factory:** the three original remote Codex seats — **Lead Server**, **Builder Server**, **Reviewer Server** — plus **Local Builder p1**, **Local Reviewer**, and the operator/Codex external runtime directing atomic patches. Local Qwen work ran on inneros-5 through vLLM; Stage 4 was built by Builder Server using explicitly authorized Nexus access.
+- **Factory:** the three original remote Codex seats — **Lead Server**, **Builder Server**, **Reviewer Server** — plus **Local Builder p1**, **Local Reviewer**, and the operator/Codex external runtime directing atomic patches. Local Qwen work ran on inneros-5 through vLLM; Stage 4 was built by Builder Server on the dedicated Linux Codex runtime (`gpt-5.6-luna` via ChatGPT-backed Codex login) after Rafael authorized resuming remote seats (Nexus was authorized as an option, but its Windows credential was not transferred to Linux and was not used).
 - **Stages present:** `stage-1/` through `stage-4/` are implemented locally. Reviewer Server independently ACCEPTED the exact Stage 4 code revision `310663082594bec86b9fba82ddb674b2581f826f`, which includes the Stage 3 fix.
 - **Public repository:** https://github.com/Rafa-Innerchispa/innerspark-dark-factory-2026
 
@@ -44,10 +44,10 @@ At **14:48:27 UTC on 21 December 2026**, Rafael sent the official dispatch into 
 | `stage-1/` | Complete Stage 1 service: `Dockerfile`, `RUN.md`, and dependency-free Python source. | Builder Server only |
 | `stage-2/` | Complete Stage 2 service: the Stage 1 API extended with four ecosystems, shared-slot plans, yanks/freezes, migration and the operations dashboard. | Builder Server only |
 | `stage-3/` | Complete Stage 3 service: dependency-aware releases and plans, historical reads, and Stage 2 import compatibility. | Local Qwen Builder/seat work under operator direction; local commit `ad05667` |
-| `stage-4/` | Complete Stage 4 service: advisory revisions, late scans, known/as-of replay, accepted risk, import floors and the Stage 3 planning policy. | Builder Server using authorized Nexus; local commit `3106630` |
+| `stage-4/` | Complete Stage 4 service: advisory revisions, late scans, known/as-of replay, accepted risk, import floors and the Stage 3 planning policy. | Builder Server (`gpt-5.6-luna` via ChatGPT-backed Codex); local commit `3106630` |
 
 
-All commits under `stage-1/` and `stage-2/` are the original Builder seat's commits; no human edited either implementation. Stage 3 was built with Qwen local plus the BAND Local Builder p1 seat under operator direction, and Stage 4 was built by Builder Server using authorized Nexus access with later operator-directed patches. Their histories have not been amended, squashed, rebased, or rewritten. Root documentation, mandates and submission metadata were added by Rafael/operator.
+All commits under `stage-1/` and `stage-2/` are the original Builder seat's commits; no human edited either implementation. Stage 3 was built with Qwen local plus the BAND Local Builder p1 seat under operator direction, and Stage 4 was built by Builder Server on the dedicated Linux Codex runtime (`gpt-5.6-luna`) after resuming the remote seats, with later operator-directed patches. Their histories have not been amended, squashed, rebased, or rewritten. Root documentation, mandates and submission metadata were added by Rafael/operator.
 
 ## Run Stage 1
 
@@ -127,7 +127,7 @@ The final public-clean-clone run passed all shipped checks through Stage 4; its 
 ## Honest limitations
 
 - **Stages 1–4 are implemented locally and the exact Stage 4 revision was independently ACCEPTED.** The final public report passes 8/8, 12/12, 6/6 and 6/6 with `highest_contiguous=4`; it is not hidden-suite coverage. Stage 1 had extensive independent probes and Stage 2 has Local Reviewer acceptance; these facts and the final acceptance do not turn shipped samples into a complete hidden-case audit.
-- **Cost:** the regenerated `usage.json` covers 17 Codex sessions from the listed provider homes: 2 `gpt-5.6-luna` sessions and 15 local-Qwen sessions. Both model ids are unpriced by the supplied harness. It does not count direct operator calls to the local Qwen `/v1/chat/completions` endpoint. The counted local-Qwen sessions use the operator's existing vLLM service on inneros-5 rather than ChatGPT/Codex or Nexus credits; hardware, electricity and shared-capacity cost are not monetised here.
+- **Cost:** the regenerated `usage.json` covers 17 Codex sessions from the listed provider homes: 2 `gpt-5.6-luna` sessions and 15 local-Qwen sessions. Both model ids are unpriced by the supplied harness. It does not count direct operator calls to the local Qwen `/v1/chat/completions` endpoint. The counted local-Qwen sessions use the operator's existing vLLM service on inneros-5 rather than ChatGPT/Codex credits (Nexus was not transferred to or used on Linux); hardware, electricity and shared-capacity cost are not monetised here.
 - **Local model operating limits:** Qwen3-Coder-30B-A3B AWQ ran in a healthy vLLM service with a configured 262,144-token context ceiling, fp8 KV cache and 0.95 GPU-util setting. The 262K value is a context ceiling, not a speed claim. The operator used persisted Compose configuration and short directed steps; this does not constitute a fully autonomous multi-hour code audit.
 - **Host harness environment:** Reviewer's plain system `python3` lacked `pytest`, so its host-mode collection failed and is preserved. Isolated Docker verification, which is how judging runs, passed; Builder's host run with the prepared `.venv` also passed.
 - **One process deviation:** during a broad tooling lookup, Reviewer's `rg` output exposed a few lines from a later-stage spec before Stage 1 closed. They were not used in code, requirements, or handoffs; the room log is unedited and the deviation is disclosed in `FACTORY.md`.
