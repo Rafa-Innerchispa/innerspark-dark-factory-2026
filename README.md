@@ -3,8 +3,8 @@
 Official entry to the **Starfield Labs × BAND Dark Factory Hackathon 2026**, track **Exposure**.
 
 - **Team:** Rafael López (`@rafagye`), competing solo under the team **InnerSpark Dark Factory** (invite-only, one member).
-- **Factory:** the three original remote Codex seats — **Lead Server**, **Builder Server**, **Reviewer Server** — plus **Local Reviewer**, a fourth BAND seat running Codex against a local Qwen3-Coder model on inneros-5 through vLLM. The local seat was added after the deadline extension to continue verification without spending more ChatGPT/Codex credits.
-- **Stages submitted:** `stage-1/` and `stage-2/`.
+- **Factory:** the three original remote Codex seats — **Lead Server**, **Builder Server**, **Reviewer Server** — plus **Local Builder p1**, **Local Reviewer**, and the operator/Codex external runtime directing atomic patches. Local Qwen work ran on inneros-5 through vLLM; Stage 4 was built by Builder Server using explicitly authorized Nexus access.
+- **Stages present:** `stage-1/` through `stage-4/` are implemented locally. Final independent Reviewer Server verification of Stages 3–4 is still pending.
 - **Public repository:** https://github.com/Rafa-Innerchispa/innerspark-dark-factory-2026
 
 ## Result at a glance
@@ -13,10 +13,20 @@ Official entry to the **Starfield Labs × BAND Dark Factory Hackathon 2026**, tr
 |---|---|---|---|
 | Stage 1 | 8/8 host + isolated on fixed `8027ef6` (self-check) | **ACCEPTED** on `8027ef6`; clean clone isolated 8/8 + contract probes | Yes |
 | Stage 2 | 12/12 Stage 2 + 8/8 Stage 1 on `55f0bad`, host and isolated | **ACCEPTED by Local Reviewer** on `55f0bad`; fresh detached clone, isolated 8/8 Stage 1 + 12/12 Stage 2 | Yes |
+| Stage 3 | Local harness 6/6 on `ad05667` | Independent final review pending | Yes, local |
+| Stage 4 | Local harness 6/6 on `3106630` (full run also 8/8, 12/12, 6/6, 6/6) | Independent final review pending | Yes, local |
 
 Stage 2 was implemented by the original Builder Server and pushed as `55f0bad0757901d4ba38edda2aff57d5eeb01786` after Stage 1 closed. The original paid seats were paused to conserve ChatGPT/Codex credits. After the deadline extension, Rafael authorized a separate local-model Reviewer seat. Local Reviewer cloned the exact commit, executed the isolated harness itself and accepted it. Its acceptance covers the shipped suite and read-only inspection; hidden-suite coverage is not claimed.
 
 The shipped checks are only a small fraction of the graded suite. The band implemented from the full specification, and the limitations of what has actually been demonstrated are stated below and in [`FACTORY.md`](FACTORY.md).
+
+### Current Stage 3–4 status
+
+The requested Stage 4 fixes report is `/home/rlopez/band-work/checks/stage4-fixes-1797908259413337372/report.json`; after the later stale-time precedence fix, the final rerun is `/home/rlopez/band-work/checks/stage4-precedence-fixes-1797908585787446080/report.json`. Both record Stage 1 **8/8**, Stage 2 **12/12**, Stage 3 **6/6**, Stage 4 **6/6**, `highest_contiguous=4`, and `claimed_stage=4`. These are shipped checks only; they are not hidden-suite coverage and do not replace the pending independent final verdict.
+
+Stage 3 is at commit `ad056677d2076c17c933ae7d8c82b5ea0b9f8cad` (including the earlier `0c5c108` implementation and the cross-service import fix). Reviewer Server reproduced a real bug in which Stage 3 rejected a valid independent Stage 2 export because it checked the foreign producer with the local producer; the fix was validated by a Stage 2 → Stage 3 import returning `204`.
+
+Stage 4 is at local commit `310663082594bec86b9fba82ddb674b2581f826f`. It includes amendments and withdrawals, late scans and known/as-of replay, acceptances, ecosystem-aware planning, import floors, same-day `(day,seq)` replay, sanitized advisory responses, and stale-time precedence for withdrawn advisories. A Stage 3 → Stage 4 cross-process import returned `204`.
 
 ## The run in one paragraph
 
@@ -33,9 +43,11 @@ At **14:48:27 UTC on 21 December 2026**, Rafael sent the official dispatch into 
 | `usage.json` | Token counts per model read from the dedicated Codex session logs by the supplied `harness usage` command. No transcript is included. | Harness |
 | `stage-1/` | Complete Stage 1 service: `Dockerfile`, `RUN.md`, and dependency-free Python source. | Builder Server only |
 | `stage-2/` | Complete Stage 2 service: the Stage 1 API extended with four ecosystems, shared-slot plans, yanks/freezes, migration and the operations dashboard. | Builder Server only |
+| `stage-3/` | Complete Stage 3 service: dependency-aware releases and plans, historical reads, and Stage 2 import compatibility. | Local Qwen Builder/seat work under operator direction; local commit `ad05667` |
+| `stage-4/` | Complete Stage 4 service: advisory revisions, late scans, known/as-of replay, accepted risk, import floors and the Stage 3 planning policy. | Builder Server using authorized Nexus; local commit `3106630` |
 
 
-All commits under `stage-1/` and `stage-2/` are the original Builder seat's commits. Their history has not been amended, squashed, rebased, or rewritten. Root documentation, mandates and submission metadata were added by Rafael/operator; no human edited either service implementation.
+All commits under `stage-1/` and `stage-2/` are the original Builder seat's commits. Stage 3 was built with Qwen local plus the BAND Local Builder p1 seat under operator direction, and Stage 4 was built by Builder Server using authorized Nexus access. Their histories have not been amended, squashed, rebased, or rewritten. Root documentation, mandates and submission metadata were added by Rafael/operator; no human edited the service implementations.
 
 ## Run Stage 1
 
@@ -60,6 +72,20 @@ curl -fsS http://127.0.0.1:8000/health
 ```
 
 The Stage 2 image is also self-contained, needs no outbound network at run time and includes the browser dashboard served by the same process.
+
+## Run Stage 3 and Stage 4
+
+The later services use the same dependency-free HTTP pattern and persist state under `/data`:
+
+```sh
+docker build -t innerspark-exposure-stage3 ./stage-3
+docker run --rm -e PORT=8000 -p 8000:8000 innerspark-exposure-stage3
+
+docker build -t innerspark-exposure-stage4 ./stage-4
+docker run --rm -e PORT=8000 -p 8000:8000 innerspark-exposure-stage4
+```
+
+In each case, `curl -fsS http://127.0.0.1:8000/health` is the readiness check. Runtime outbound networking is not required.
 
 ## Reproduce the verification
 
@@ -88,6 +114,8 @@ Builder Server's own host-mode run used the prepared kickoff `.venv` and passed 
 
 On Stage 2, Builder Server's own host and isolated runs passed Stage 1 8/8 and Stage 2 12/12 on `55f0bad`. After the deadline extension, Local Reviewer created a fresh detached clone at `official/local-review-55f0bad`, checked out the exact SHA, and executed the isolated harness itself. Its completed report (`checks/reviewer-local-stage2-isolated-20261221-01/report.json`) records `revision: 55f0bad…`, Stage 1 pass 8/8, Stage 2 pass 12/12, `highest_contiguous: 2`, `claimed_stage: 2`, and the expected Stage 3 overshoot failure. It reported: “I accept the implementation… Only the shipped test suite was run; no hidden-suite coverage is claimed.”
 
+The latest local Stage 4 run used a new output directory and passed all shipped checks through Stage 4; its report is `checks/stage4-fixes-1797908259413337372/report.json`. Small directed checks additionally covered accepted exploited risk, same-day close/reopen, freeze stale ordering, advisory sanitization, and Stage 3 import floors. Independent final verification by Reviewer Server remains pending.
+
 ## What was reused
 
 - BAND `0.6.3` for the room, seats, tasks, and official room export.
@@ -98,8 +126,8 @@ On Stage 2, Builder Server's own host and isolated runs passed Stage 1 8/8 and S
 
 ## Honest limitations
 
-- **Stages 1–2 are submitted; Stages 3–4 are not implemented or claimed.** The shipped Stage 2 suite is only a sample of the held-back graded suite. Stage 1 had extensive independent probes; Local Reviewer's Stage 2 acceptance rests on its isolated harness run and read-only inspection, not a complete hidden-case audit. Builder also reported migration checks, but those are implementer evidence.
+- **Stages 1–4 are implemented locally, but only shipped checks are claimed here.** The latest report passes 8/8, 12/12, 6/6 and 6/6 with `highest_contiguous=4`; it is not hidden-suite coverage. Independent final review of Stages 3–4 by Reviewer Server is still pending. Stage 1 had extensive independent probes and Stage 2 has Local Reviewer acceptance; those facts do not turn the shipped samples into complete hidden-case audits.
 - **Cost:** the original three seats ran on the ChatGPT-backed Codex login with `gpt-5.6-luna` until paused. `usage.json` reports those real tokens plus Local Reviewer's local Qwen tokens. Both model ids are unpriced by the supplied harness. The local Qwen calls do not spend ChatGPT/Codex or Nexus credits; they use the operator's existing vLLM service on inneros-5, whose hardware/electricity and shared-capacity cost is not monetised here.
-- **Local model operating limits:** Qwen3-Coder has a 32K window and repeatedly auto-compacted when given the entire Stage 1+2 specification at once. The operator reset its conversation and assigned short verification steps. It executed the harness commands itself; it did not perform a fully autonomous multi-hour code audit. This limitation is part of the factory record, not hidden.
+- **Local model operating limits:** Qwen3-Coder-30B-A3B AWQ ran in a healthy vLLM service with a configured 262,144-token context ceiling, fp8 KV cache and 0.95 GPU-util setting. The 262K value is a context ceiling, not a speed claim. The operator used persisted Compose configuration and short directed steps; this does not constitute a fully autonomous multi-hour code audit.
 - **Host harness environment:** Reviewer's plain system `python3` lacked `pytest`, so its host-mode collection failed and is preserved. Isolated Docker verification, which is how judging runs, passed; Builder's host run with the prepared `.venv` also passed.
 - **One process deviation:** during a broad tooling lookup, Reviewer's `rg` output exposed a few lines from a later-stage spec before Stage 1 closed. They were not used in code, requirements, or handoffs; the room log is unedited and the deviation is disclosed in `FACTORY.md`.
