@@ -661,7 +661,7 @@ class Exposure:
         state = doc.get("state")
         if not isinstance(state, dict) or not isinstance(doc.get("signature"), str):
             raise BadInput("invalid export")
-        if doc["format"] in ("exposure-stage2-v1", "exposure-stage3-v1"):
+        if doc["format"] == "exposure-stage3-v1":
             canonical = json.dumps(state, separators=(",", ":"), sort_keys=True)
             expected = hashlib.sha256((self.producer + canonical).encode()).hexdigest()
             if not secrets.compare_digest(doc["signature"], expected): raise BadInput("foreign export")
