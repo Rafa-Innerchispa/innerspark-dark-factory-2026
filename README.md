@@ -4,7 +4,7 @@ Official entry to the **Starfield Labs × BAND Dark Factory Hackathon 2026**, tr
 
 - **Team:** Rafael López (`@rafagye`), competing solo under the team **InnerSpark Dark Factory** (invite-only, one member).
 - **Factory:** the three original remote Codex seats — **Lead Server**, **Builder Server**, **Reviewer Server** — plus **Local Builder p1**, **Local Reviewer**, and the operator/Codex external runtime directing atomic patches. Local Qwen work ran on inneros-5 through vLLM; Stage 4 was built by Builder Server using explicitly authorized Nexus access.
-- **Stages present:** `stage-1/` through `stage-4/` are implemented locally. Final independent Reviewer Server verification of Stages 3–4 is still pending.
+- **Stages present:** `stage-1/` through `stage-4/` are implemented locally. Reviewer Server independently ACCEPTED the exact Stage 4 code revision `310663082594bec86b9fba82ddb674b2581f826f`, which includes the Stage 3 fix.
 - **Public repository:** https://github.com/Rafa-Innerchispa/innerspark-dark-factory-2026
 
 ## Result at a glance
@@ -13,8 +13,8 @@ Official entry to the **Starfield Labs × BAND Dark Factory Hackathon 2026**, tr
 |---|---|---|---|
 | Stage 1 | 8/8 host + isolated on fixed `8027ef6` (self-check) | **ACCEPTED** on `8027ef6`; clean clone isolated 8/8 + contract probes | Yes |
 | Stage 2 | 12/12 Stage 2 + 8/8 Stage 1 on `55f0bad`, host and isolated | **ACCEPTED by Local Reviewer** on `55f0bad`; fresh detached clone, isolated 8/8 Stage 1 + 12/12 Stage 2 | Yes |
-| Stage 3 | Local harness 6/6 on `ad05667` | Independent final review pending | Yes, local |
-| Stage 4 | Local harness 6/6 on `3106630` (full run also 8/8, 12/12, 6/6, 6/6) | Independent final review pending | Yes, local |
+| Stage 3 | Local harness 6/6 on `ad05667` | ACCEPTED independently as part of code `3106630` | Yes, local |
+| Stage 4 | Local harness 6/6 on `3106630` (full run also 8/8, 12/12, 6/6, 6/6) | ACCEPTED independently by Reviewer Server | Yes, local |
 
 Stage 2 was implemented by the original Builder Server and pushed as `55f0bad0757901d4ba38edda2aff57d5eeb01786` after Stage 1 closed. The original paid seats were paused to conserve ChatGPT/Codex credits. After the deadline extension, Rafael authorized a separate local-model Reviewer seat. Local Reviewer cloned the exact commit, executed the isolated harness itself and accepted it. Its acceptance covers the shipped suite and read-only inspection; hidden-suite coverage is not claimed.
 
@@ -22,9 +22,9 @@ The shipped checks are only a small fraction of the graded suite. The band imple
 
 ### Current Stage 3–4 status
 
-The requested Stage 4 fixes report is `/home/rlopez/band-work/checks/stage4-fixes-1797908259413337372/report.json`; after the later stale-time precedence fix, the final rerun is `/home/rlopez/band-work/checks/stage4-precedence-fixes-1797908585787446080/report.json`. Both record Stage 1 **8/8**, Stage 2 **12/12**, Stage 3 **6/6**, Stage 4 **6/6**, `highest_contiguous=4`, and `claimed_stage=4`. These are shipped checks only; they are not hidden-suite coverage and do not replace the pending independent final verdict.
+The final independent Reviewer Server report for exact code `310663082594bec86b9fba82ddb674b2581f826f` is `/home/rlopez/band-work/checks/reviewer-stage4-3106630-isolated-20261222/report.json`: Stage 1 **8/8**, Stage 2 **12/12**, Stage 3 **6/6**, Stage 4 **6/6**, `highest_contiguous=4`, and `claimed_stage=4`; the directed stale-time-before-withdrawn check also passed. The public-clean-clone verification at `f200d0f1694ba934c66531492cdeb96c7c115f5f` is `/home/rlopez/band-work/checks/final-public-f200d0f-1797909203/report.json` with the same counts. These remain shipped checks only; they are not hidden-suite coverage.
 
-Stage 3 is at commit `ad056677d2076c17c933ae7d8c82b5ea0b9f8cad` (including the earlier `0c5c108` implementation and the cross-service import fix). Reviewer Server reproduced a real bug in which Stage 3 rejected a valid independent Stage 2 export because it checked the foreign producer with the local producer; the fix was validated by a Stage 2 → Stage 3 import returning `204`.
+Stage 3 is at commit `ad056677d2076c17c933ae7d8c82b5ea0b9f8cad` (including the earlier `0c5c108` implementation and the cross-service import fix), and that fix is part of the accepted Stage 4 code revision `310663082594bec86b9fba82ddb674b2581f826f`. Reviewer Server reproduced a real bug in which Stage 3 rejected a valid independent Stage 2 export because it checked the foreign producer with the local producer; the fix was validated by a Stage 2 → Stage 3 import returning `204`.
 
 Stage 4 is at local commit `310663082594bec86b9fba82ddb674b2581f826f`. It includes amendments and withdrawals, late scans and known/as-of replay, acceptances, ecosystem-aware planning, import floors, same-day `(day,seq)` replay, sanitized advisory responses, and stale-time precedence for withdrawn advisories. A Stage 3 → Stage 4 cross-process import returned `204`.
 
@@ -114,7 +114,7 @@ Builder Server's own host-mode run used the prepared kickoff `.venv` and passed 
 
 On Stage 2, Builder Server's own host and isolated runs passed Stage 1 8/8 and Stage 2 12/12 on `55f0bad`. After the deadline extension, Local Reviewer created a fresh detached clone at `official/local-review-55f0bad`, checked out the exact SHA, and executed the isolated harness itself. Its completed report (`checks/reviewer-local-stage2-isolated-20261221-01/report.json`) records `revision: 55f0bad…`, Stage 1 pass 8/8, Stage 2 pass 12/12, `highest_contiguous: 2`, `claimed_stage: 2`, and the expected Stage 3 overshoot failure. It reported: “I accept the implementation… Only the shipped test suite was run; no hidden-suite coverage is claimed.”
 
-The latest local Stage 4 run used a new output directory and passed all shipped checks through Stage 4; its report is `checks/stage4-fixes-1797908259413337372/report.json`. Small directed checks additionally covered accepted exploited risk, same-day close/reopen, freeze stale ordering, advisory sanitization, and Stage 3 import floors. Independent final verification by Reviewer Server remains pending.
+The final public-clean-clone run passed all shipped checks through Stage 4; its report is `/home/rlopez/band-work/checks/final-public-f200d0f-1797909203/report.json`. Reviewer Server independently ACCEPTED exact code `310663082594bec86b9fba82ddb674b2581f826f`; the independent report is `/home/rlopez/band-work/checks/reviewer-stage4-3106630-isolated-20261222/report.json`. Small directed checks additionally covered accepted exploited risk, same-day close/reopen, freeze stale ordering, advisory sanitization, import floors, and stale-time precedence. These are shipped checks only, not hidden-suite coverage.
 
 ## What was reused
 
@@ -126,7 +126,7 @@ The latest local Stage 4 run used a new output directory and passed all shipped 
 
 ## Honest limitations
 
-- **Stages 1–4 are implemented locally, but only shipped checks are claimed here.** The latest report passes 8/8, 12/12, 6/6 and 6/6 with `highest_contiguous=4`; it is not hidden-suite coverage. Independent final review of Stages 3–4 by Reviewer Server is still pending. Stage 1 had extensive independent probes and Stage 2 has Local Reviewer acceptance; those facts do not turn the shipped samples into complete hidden-case audits.
+- **Stages 1–4 are implemented locally and the exact Stage 4 revision was independently ACCEPTED.** The final public report passes 8/8, 12/12, 6/6 and 6/6 with `highest_contiguous=4`; it is not hidden-suite coverage. Stage 1 had extensive independent probes and Stage 2 has Local Reviewer acceptance; these facts and the final acceptance do not turn shipped samples into a complete hidden-case audit.
 - **Cost:** the regenerated `usage.json` covers 17 Codex sessions from the listed provider homes: 2 `gpt-5.6-luna` sessions and 15 local-Qwen sessions. Both model ids are unpriced by the supplied harness. It does not count direct operator calls to the local Qwen `/v1/chat/completions` endpoint. The counted local-Qwen sessions use the operator's existing vLLM service on inneros-5 rather than ChatGPT/Codex or Nexus credits; hardware, electricity and shared-capacity cost are not monetised here.
 - **Local model operating limits:** Qwen3-Coder-30B-A3B AWQ ran in a healthy vLLM service with a configured 262,144-token context ceiling, fp8 KV cache and 0.95 GPU-util setting. The 262K value is a context ceiling, not a speed claim. The operator used persisted Compose configuration and short directed steps; this does not constitute a fully autonomous multi-hour code audit.
 - **Host harness environment:** Reviewer's plain system `python3` lacked `pytest`, so its host-mode collection failed and is preserved. Isolated Docker verification, which is how judging runs, passed; Builder's host run with the prepared `.venv` also passed.
