@@ -47,7 +47,7 @@ At **14:48:27 UTC on 21 December 2026**, Rafael sent the official dispatch into 
 | `stage-4/` | Complete Stage 4 service: advisory revisions, late scans, known/as-of replay, accepted risk, import floors and the Stage 3 planning policy. | Builder Server using authorized Nexus; local commit `3106630` |
 
 
-All commits under `stage-1/` and `stage-2/` are the original Builder seat's commits. Stage 3 was built with Qwen local plus the BAND Local Builder p1 seat under operator direction, and Stage 4 was built by Builder Server using authorized Nexus access. Their histories have not been amended, squashed, rebased, or rewritten. Root documentation, mandates and submission metadata were added by Rafael/operator; no human edited the service implementations.
+All commits under `stage-1/` and `stage-2/` are the original Builder seat's commits; no human edited either implementation. Stage 3 was built with Qwen local plus the BAND Local Builder p1 seat under operator direction, and Stage 4 was built by Builder Server using authorized Nexus access with later operator-directed patches. Their histories have not been amended, squashed, rebased, or rewritten. Root documentation, mandates and submission metadata were added by Rafael/operator.
 
 ## Run Stage 1
 
