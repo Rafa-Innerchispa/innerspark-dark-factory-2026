@@ -1115,11 +1115,10 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
 
                 if special == "amendments":
                     adv = self.app.state["advisories"][path_id]
-                    day = None
+                    day = self.app.validate_day(body)
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
                     if adv.get("withdrawn_day") is not None: answer = err("withdrawn")
                     else:
-                        day = self.app.validate_day(body)
-                        if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
                         seq = self.app.mutation_seq()
                         if "ranges" in body:
                             adv["ranges"] = self.app.ranges(body["ranges"], adv.get("ecosystem", "plain"))
@@ -1132,11 +1131,10 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
 
                 if special == "withdrawal":
                     adv = self.app.state["advisories"][path_id]
-                    day = None
+                    day = self.app.validate_day(body)
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
                     if adv.get("withdrawn_day") is not None: answer = err("withdrawn")
                     else:
-                        day = self.app.validate_day(body)
-                        if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
                         adv["withdrawn_day"] = day; adv["withdrawn_seq"] = self.app.mutation_seq()
                         self.app.reconcile(day)
                         answer = (200, {"advisory": self.app.public_advisory(adv)})
