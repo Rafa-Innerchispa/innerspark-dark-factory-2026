@@ -222,6 +222,7 @@ def reset_state(body: dict, producer: str) -> dict:
         "advisories": {}, "open_exposures": {}, "exposure_events": [],
         "plans": {}, "acceptances": [], "history_log": [], "sequence": 0,
         "highest_day": 0, "idempotency": {}, "stage": 4, "as_of_floor": 0,
+        "scan_floor": 0, "known_floor": 0,
     }
 
 
@@ -442,6 +443,12 @@ class Exposure:
             return None
         return current
 
+    def public_advisory(self, adv: dict) -> dict:
+        fields = ("advisory_id", "ecosystem", "package", "ranges", "severity",
+                  "likelihood", "published_day", "exploited_day", "amended_day",
+                  "withdrawn_day")
+        return {name: json_copy(adv[name]) for name in fields if name in adv}
+
     def scan_at(self, dep: dict, day: int, cutoff=None):
         scans = [s for s in dep.get("scans", [])
                  if s.get("day", 0) <= day and self.record_seq_allowed(s, cutoff)]
@@ -493,42 +500,47 @@ class Exposure:
             if deployment_filter is not None and did != deployment_filter:
                 continue
             dep = self.state["deployments"][did]
-            keys = set()
-            for scan in dep.get("scans", []):
-                if self.record_seq_allowed(scan, cutoff):
-                    keys.update(scan.get("packages", {}))
-            for aid, adv in self.state["advisories"].items():
-                if self.record_seq_allowed({"seq": adv.get("published_seq", 0)}, cutoff):
-                    keys.add(pkg_key(adv.get("ecosystem", "plain"), adv["package"]))
             for aid, adv in self.state["advisories"].items():
                 eco = adv.get("ecosystem", "plain")
                 pkey = pkg_key(eco, adv["package"])
-                if pkey not in keys:
-                    continue
+                moments = []
+                for scan in dep.get("scans", []):
+                    if scan.get("day", 0) <= now and self.record_seq_allowed(scan, cutoff):
+                        moments.append((scan["day"], scan.get("seq", 0), "scan", scan))
+                for history in adv.get("history", []):
+                    if history.get("day", adv.get("published_day", 0)) <= now and self.record_seq_allowed(history, cutoff):
+                        moments.append((history.get("day", 0), history.get("seq", 0), "advisory", history))
+                if adv.get("withdrawn_day") is not None and self.record_seq_allowed(
+                        {"seq": adv.get("withdrawn_seq", 0)}, cutoff):
+                    if adv["withdrawn_day"] <= now:
+                        moments.append((adv["withdrawn_day"], adv.get("withdrawn_seq", 0), "withdrawal", None))
+                moments.sort(key=lambda item: (item[0], item[1], item[2]))
+                running = None
+                state = None
                 opened = None
-                for moment in range(now + 1):
-                    scan = self.scan_at(dep, moment, cutoff)
-                    running = scan.get("packages", {}).get(pkey) if scan else None
-                    state = self.advisory_at(adv, moment, cutoff)
-                    exposed = running is not None and state is not None and inside(eco, running, state["ranges"])
+                for moment_day, _seq, kind, value in moments:
+                    if kind == "scan":
+                        running = value.get("packages", {})
+                    elif kind == "advisory":
+                        state = value
+                    else:
+                        state = None
+                    exposed = running is not None and state is not None and pkey in running and inside(eco, running[pkey], state["ranges"])
                     if exposed and opened is None:
-                        opened = moment
-                    if not exposed and opened is not None:
+                        opened = moment_day
+                    elif not exposed and opened is not None:
                         opened = None
-                scan = self.scan_at(dep, now, cutoff)
-                running = scan.get("packages", {}).get(pkey) if scan else None
-                state = self.advisory_at(adv, now, cutoff)
-                if opened is None or running is None or state is None or not inside(eco, running, state["ranges"]):
+                if opened is None or running is None or state is None or pkey not in running or not inside(eco, running[pkey], state["ranges"]):
                     continue
                 due = fix_by(opened, state["severity"])
                 accepted = self.accepted_until(did, aid, now, cutoff)
                 flag_day = adv.get("exploited_day")
                 flag_allowed = flag_day is not None and self.record_seq_allowed(
                     {"seq": adv.get("exploited_seq", 0)}, cutoff) and flag_day <= now
-                packages = scan.get("packages", {}) if scan else {}
+                packages = running
                 via = self.via_map(packages).get(pkey, [])
                 rows.append({"deployment_id": did, "advisory_id": aid, "ecosystem": eco,
-                             "package": adv["package"], "version": running, "via": via,
+                             "package": adv["package"], "version": running[pkey], "via": via,
                              "opened_day": opened, "fix_by": due, "severity": state["severity"],
                              "exploited": flag_allowed and flag_day <= now,
                              "overdue": now > due and accepted is None,
@@ -739,12 +751,19 @@ class Exposure:
         restored.setdefault("acceptances", [])
         restored.setdefault("history_log", [])
         restored.setdefault("sequence", 0)
+        restored.setdefault("scan_floor", 0)
+        restored.setdefault("known_floor", 0)
 
         for bucket in restored.get("releases", {}).values():
             for row in bucket.values():
                 row.setdefault("requires", [])
         if doc["format"] in ("exposure-stage1-v1", "exposure-stage2-v1"):
             restored["as_of_floor"] = restored["highest_day"]
+            restored["scan_floor"] = restored["highest_day"]
+            restored["known_floor"] = restored["highest_day"]
+        elif doc["format"] == "exposure-stage3-v1":
+            restored["scan_floor"] = restored["highest_day"]
+            restored["known_floor"] = restored["highest_day"]
         else:
             restored.setdefault("as_of_floor", 0)
         if doc["format"] == "exposure-stage1-v1":
@@ -940,7 +959,7 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                     as_of = self.app.parse_as_of(q.get("as_of", [None])[0])
                     known = q.get("known", [None])[0]
                     if known is not None:
-                        if as_of is None or not re.fullmatch(r"[0-9]+", known) or int(known) < as_of or int(known) > self.app.state["highest_day"]:
+                        if as_of is None or not re.fullmatch(r"[0-9]+", known) or int(known) < as_of or int(known) < self.app.state.get("known_floor", 0) or int(known) > self.app.state["highest_day"]:
                             raise BadInput("invalid known")
                         known = int(known)
                     now = self.app.state["highest_day"] if as_of is None else as_of
@@ -950,9 +969,8 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                         adv = self.app.state["advisories"][row["advisory_id"]]
                         dep = self.app.state["deployments"][row["deployment_id"]]
                         criticality, _ = self.app.attr_at(dep, now)
-                        if row.get("accepted_until") is not None:
-                            continue
-                        risk += criticality * row.get("severity", adv["severity"]) * (10 if row["exploited"] else 1) * (5 if now > row["fix_by"] else 1)
+                        if row.get("accepted_until") is None:
+                            risk += criticality * row.get("severity", adv["severity"]) * (10 if row["exploited"] else 1) * (5 if now > row["fix_by"] else 1)
                         overdue += int(row["overdue"])
                         exploited += int(row["exploited"])
                     return self.send(200, {"day": now, "open_exposures": len(rows), "overdue": overdue, "exploited_open": exploited, "risk": risk})
@@ -979,7 +997,7 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                     as_of = self.app.parse_as_of(q.get("as_of", [None])[0])
                     known = q.get("known", [None])[0]
                     if known is not None:
-                        if as_of is None or not re.fullmatch(r"[0-9]+", known) or int(known) < as_of or int(known) > self.app.state["highest_day"]:
+                        if as_of is None or not re.fullmatch(r"[0-9]+", known) or int(known) < as_of or int(known) < self.app.state.get("known_floor", 0) or int(known) > self.app.state["highest_day"]:
                             raise BadInput("invalid known")
                         known = int(known)
                     rows = self.app.exposure_rows(dep_filter, as_of=as_of, known=known)
@@ -1007,7 +1025,7 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                     aid = self.app.path_id(path.split("/")[2])
                     adv = self.app.state["advisories"].get(aid)
                     if adv is None: return self.send(*err("not_found", "advisory not found"))
-                    return self.send(200, {"advisory": adv})
+                    return self.send(200, {"advisory": self.app.public_advisory(adv)})
                 return self.send(*err("not_found", "unknown endpoint"))
             except BadInput as e:
                 return self.fail(e)
@@ -1092,7 +1110,7 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                                "history": [{"day": day, "seq": seq, "ranges": rs, "severity": body["severity"]}]}
                         self.app.state["advisories"][aid] = adv
                         self.app.reconcile(day)
-                        answer = (201, {"advisory": adv})
+                        answer = (201, {"advisory": self.app.public_advisory(adv)})
                     return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, *answer, day=day if answer[0] == 201 else None))
 
                 if special == "amendments":
@@ -1109,7 +1127,7 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                         adv["amended_day"] = day
                         adv.setdefault("history", []).append({"day": day, "seq": seq, "ranges": adv["ranges"], "severity": adv["severity"]})
                         self.app.reconcile(day)
-                        answer = (200, {"advisory": adv})
+                        answer = (200, {"advisory": self.app.public_advisory(adv)})
                     return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, *answer, day=day if answer[0] == 200 else None))
 
                 if special == "withdrawal":
@@ -1121,7 +1139,7 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                         if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
                         adv["withdrawn_day"] = day; adv["withdrawn_seq"] = self.app.mutation_seq()
                         self.app.reconcile(day)
-                        answer = (200, {"advisory": adv})
+                        answer = (200, {"advisory": self.app.public_advisory(adv)})
                     return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, *answer, day=day if answer[0] == 200 else None))
 
                 if path == "/yanks":
@@ -1142,7 +1160,7 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                     exact(body, {"deployment_id", "from", "until", "day"})
                     did = self.app.path_id(body["deployment_id"]); day = self.app.validate_day(body)
                     if not is_int(body["from"]) or not is_int(body["until"]) or body["from"] < day or body["until"] < body["from"]: raise BadInput("invalid freeze")
-                    if day < self.app.state["highest_day"] - 14: return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    if self.app.stale(day): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
                     dep = self.app.state["deployments"].get(did)
                     if dep is None or (caller.startswith("team:") and dep["team_id"] != caller[5:]): return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("not_found", "deployment not found")))
                     freeze = {"deployment_id": did, "from": body["from"], "until": body["until"], "day": day}
@@ -1159,7 +1177,7 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                     elif since < adv["published_day"]: answer = err("before_publication")
                     elif adv["exploited_day"] is not None: answer = err("already_exploited")
                     else:
-                        adv["exploited_day"] = since; adv["exploited_flag_day"] = day; adv["exploited_seq"] = self.app.mutation_seq(); answer = (200, {"advisory": adv})
+                        adv["exploited_day"] = since; adv["exploited_flag_day"] = day; adv["exploited_seq"] = self.app.mutation_seq(); answer = (200, {"advisory": self.app.public_advisory(adv)})
                     return self.send(*self.app.finish_mutation(caller, key, "POST", path, body, *answer, day=day if answer[0] == 200 else None))
 
                 if special == "scans":
@@ -1171,7 +1189,8 @@ open.onclick=load;refresh.onclick=load;select.onchange=load;})();
                         eco = self.app.ecosystem(row); pkey = pkg_key(eco, row["package"])
                         if not valid_package(row["package"]) or pkey in packages: raise BadInput("duplicate package")
                         version(eco, row["version"]); packages[pkey] = row["version"]
-                    if day < self.app.state["highest_day"] - 14: return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
+                    if day < max(self.app.state["highest_day"] - 14, self.app.state.get("scan_floor", 0)):
+                        return self.send(*self.app.idem_finish(caller, key, "POST", path, body, err("stale_time")))
                     for pkey, ver in packages.items():
                         eco, pkg = pkey.split("\x00", 1)
                         if self.app.release_for(eco, pkg, ver) is None:
